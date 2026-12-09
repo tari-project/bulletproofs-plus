@@ -13,7 +13,7 @@ In particular, it supports:
 - **Proof aggregation**. You can generate a proof containing multiple range assertions in an efficient way.
 - **Extended commitments**. Commitments may contain multiple masks.
 - **Batch verification**. Verifying a set of multiple proofs is extremely fast.
-- **Minimum value promises**. You can prove that a commitment binds to at least a specified value.
+- **Minimum value promises**. You can prove that a commitment binds to at least a specified value. A promise `M` for an `n`-bit range proof proves `M <= v <= M + 2^n - 1`, not `v <= 2^n - 1`; callers that need `v <= 2^n - 1` must enforce it separately (for example, by aggregating a commitment to `(2^n - 1) - v`; [tari-crypto](https://github.com/tari-project/tari-crypto) provides helpers for `n = 64`).
 - **Mask extraction**. If the prover and verifier agree on a shared secret, the verifier can use it to recover the mask used for the commitment in a non-aggregated proof.
 
 Compared to an [updated fork](https://github.com/tari-project/bulletproofs) of the `dalek-cryptography` [Bulletproofs](https://github.com/dalek-cryptography/bulletproofs) implementation, this Bulletproofs+ implementation is:

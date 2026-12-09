@@ -271,6 +271,29 @@ where
         witness: &RangeWitness,
         rng: &mut R,
     ) -> Result<Self, ProofError> {
+        Self::prove_with_rng_inner(transcript, statement, witness, rng, false)
+    }
+
+    /// Test-only prover whose witness values are already offset by their minimum value promises, so it can prove
+    /// committed values `M + delta` that do not fit in a `u64`
+    #[cfg(test)]
+    pub(crate) fn prove_offset_with_rng<R: CryptoRng>(
+        transcript: &mut Transcript,
+        statement: &RangeStatement<P>,
+        witness: &RangeWitness,
+        rng: &mut R,
+    ) -> Result<Self, ProofError> {
+        Self::prove_with_rng_inner(transcript, statement, witness, rng, true)
+    }
+
+    // If `witness_is_offset` is set, each witness value is `v - M` for its minimum value promise `M` (or 0 without one)
+    fn prove_with_rng_inner<R: CryptoRng>(
+        transcript: &mut Transcript,
+        statement: &RangeStatement<P>,
+        witness: &RangeWitness,
+        rng: &mut R,
+        witness_is_offset: bool,
+    ) -> Result<Self, ProofError> {
         // Useful lengths
         let bit_length = statement.generators.bit_length();
         let aggregation_factor = statement.commitments.len();
@@ -308,13 +331,14 @@ where
 
         // Each witness opening must be valid for the corresponding statement commitment
         // This ensures correctness of the proving relation for this instance
-        for (opening, commitment) in witness.openings.iter().zip(statement.commitments.iter()) {
-            if &statement
-                .generators
-                .pc_gens
-                .commit(&Scalar::from(opening.v), &opening.r)? !=
-                commitment
-            {
+        for (i, (opening, commitment)) in witness.openings.iter().zip(statement.commitments.iter()).enumerate() {
+            let value = if witness_is_offset {
+                let minimum_value = statement.minimum_value_promises.get(i).copied().flatten();
+                Scalar::from(opening.v) + Scalar::from(minimum_value.unwrap_or(0))
+            } else {
+                Scalar::from(opening.v)
+            };
+            if &statement.generators.pc_gens.commit(&value, &opening.r)? != commitment {
                 return Err(ProofError::InvalidArgument("Witness opening is invalid!".to_string()));
             }
         }
@@ -341,7 +365,9 @@ where
             .zip(witness.openings.iter().map(|o| &o.v))
         {
             // Offset by the minimum value if needed
-            let offset_value = if let Some(minimum_value) = minimum_value {
+            let offset_value = if witness_is_offset {
+                Zeroizing::new(*value)
+            } else if let Some(minimum_value) = minimum_value {
                 Zeroizing::new(value.checked_sub(*minimum_value).ok_or(ProofError::InvalidArgument(
                     "Minimum value is larger than value".to_string(),
                 ))?)
@@ -750,6 +776,11 @@ where
     }
 
     /// Wrapper function for batch verification in different modes: mask recovery, verification, or both
+    ///
+    /// A successful verification attests that each committed value `v` lies in `[0, 2^n - 1]`, or in
+    /// `[M, M + 2^n - 1]` if its statement has a minimum value promise `M`. A promise therefore does not prove
+    /// `v <= 2^n - 1`; callers that need that bound must enforce it separately, for example by aggregating a commitment
+    /// to `(2^n - 1) - v` (tari-crypto provides helpers for `n = 64`).
     pub fn verify_batch(
         transcripts: &mut [Transcript],
         statements: &[RangeStatement<P>],
@@ -821,6 +852,28 @@ where
         let g_bases_compressed = first_statement.generators.g_bases_compressed();
         let h_base_compressed = first_statement.generators.h_base_compressed();
         let precomp = max_statement.generators.precomp();
+
+        // Check every proof's folding rounds before any allocation or transcript work, so a malformed proof anywhere
+        // in this chunk (of up to `MAX_RANGE_PROOF_BATCH_SIZE` proofs) is rejected cheaply
+        for (proof, statement) in range_proofs.iter().zip(statements) {
+            if proof.li.len() != proof.ri.len() {
+                return Err(ProofError::InvalidLength(
+                    "Vector L length not equal to vector R length".to_string(),
+                ));
+            }
+            let rounds = u32::try_from(proof.li.len()).map_err(|_| ProofError::SizeOverflow)?;
+            if rounds >= usize::BITS {
+                return Err(ProofError::SizeOverflow);
+            }
+            let full_length = statement
+                .commitments
+                .len()
+                .checked_mul(bit_length)
+                .ok_or(ProofError::SizeOverflow)?;
+            if 1usize << rounds != full_length {
+                return Err(ProofError::InvalidLength("Vector L/R length not adequate".to_string()));
+            }
+        }
 
         // Compute 2**n-1 for later use
         let two = Scalar::from(2u8);
@@ -907,22 +960,8 @@ where
             let full_length = aggregation_factor
                 .checked_mul(bit_length)
                 .ok_or(ProofError::SizeOverflow)?;
+            // Folding rounds were validated against `full_length` before the batch loop
             let rounds = proof.li.len();
-
-            if proof.li.len() != proof.ri.len() {
-                return Err(ProofError::InvalidLength(
-                    "Vector L length not equal to vector R length".to_string(),
-                ));
-            }
-
-            // Check for an overflow from the number of rounds
-            let rounds_u32 = u32::try_from(rounds).map_err(|_| ProofError::SizeOverflow)?;
-            if rounds_u32.leading_zeros() == 0 {
-                return Err(ProofError::SizeOverflow);
-            }
-            if 1usize.checked_shl(rounds_u32).ok_or(ProofError::SizeOverflow)? != full_length {
-                return Err(ProofError::InvalidLength("Vector L/R length not adequate".to_string()));
-            }
 
             // Parse out the challenges
             let (y, z, challenges, e) = batch_challenge;
@@ -1278,6 +1317,13 @@ where
         let r1 = parse_scalar(&mut chunks)?;
         let s1 = parse_scalar(&mut chunks)?;
 
+        // Reject more folding rounds than any `usize` vector length allows before collecting them
+        if chunks.len() > 2 * (usize::BITS - 1) as usize {
+            return Err(ProofError::InvalidLength(
+                "Serialized proof has too many folding rounds".to_string(),
+            ));
+        }
+
         // Extract the inner-product folding vectors `li` and `ri`
         let mut tuples = chunks
             .by_ref()
@@ -1489,15 +1535,10 @@ mod tests {
         let mut proof_bytes_meddled = proof_bytes.clone();
         for i in 0..proof_bytes.len() * 10 {
             proof_bytes_meddled.append(&mut 0u8.to_le_bytes().to_vec());
-            match RistrettoRangeProof::from_bytes(&proof_bytes_meddled) {
-                Ok(_) => {
-                    // Adding two zero-valued byte representations of CompressedRistretto would be valid
-                    assert_eq!((i + 1) % 64, 0);
-                },
-                Err(_) => {
-                    assert_ne!((i + 1) % 64, 0);
-                },
-            }
+            // Adding two zero-valued byte representations of CompressedRistretto would be valid, up to the
+            // folding round cap (the proof already has one round)
+            let valid = (i + 1) % 64 == 0 && 1 + (i + 1) / 64 < usize::BITS as usize;
+            assert_eq!(RistrettoRangeProof::from_bytes(&proof_bytes_meddled).is_ok(), valid);
         }
     }
 
@@ -1900,6 +1941,159 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_verify_rejects_bad_rounds_before_transcript_work() {
+        let mut rng = ChaCha12Rng::seed_from_u64(8675309); // for testing only!
+
+        // A batch of valid 4-bit proofs, each with two folding rounds
+        let params = RangeParameters::init(
+            4,
+            1,
+            create_pedersen_gens_with_extension_degree(ExtensionDegree::DefaultPedersen),
+        )
+        .unwrap();
+        let witness = RangeWitness::init(vec![CommitmentOpening::new(1u64, vec![Scalar::ONE])]).unwrap();
+        let statement = RangeStatement::init(
+            params.clone(),
+            vec![params.pc_gens().commit(&Scalar::ONE, &[Scalar::ONE]).unwrap()],
+            vec![None],
+            None,
+        )
+        .unwrap();
+        let proof = RangeProof::prove_with_rng(&mut Transcript::new(b"Test"), &statement, &witness, &mut rng).unwrap();
+        let statements = vec![statement; 4];
+
+        let mut removed = proof.clone();
+        removed.li.pop();
+        let mut duplicated = proof.clone();
+        duplicated.ri.push(duplicated.ri[0]);
+        let mut both_removed = proof.clone();
+        both_removed.li.pop();
+        both_removed.ri.pop();
+
+        for (bad_proof, expected) in [
+            (removed, "Vector L length not equal to vector R length"),
+            (duplicated, "Vector L length not equal to vector R length"),
+            (both_removed, "Vector L/R length not adequate"),
+        ] {
+            // The malformed proof is last, behind valid proofs
+            let proofs = vec![proof.clone(), proof.clone(), proof.clone(), bad_proof];
+            let mut transcripts = vec![Transcript::new(b"Test"); 4];
+            let result = RangeProof::verify_batch(&mut transcripts, &statements, &proofs, VerifyAction::VerifyOnly);
+            assert!(matches!(result, Err(ProofError::InvalidLength(ref msg)) if msg == expected));
+
+            // Verification would have appended to each transcript, so an untouched transcript shows no work ran
+            let mut expected_challenge = [0u8; 32];
+            Transcript::new(b"Test").challenge_bytes(b"check", &mut expected_challenge);
+            for transcript in &mut transcripts {
+                let mut challenge = [0u8; 32];
+                transcript.challenge_bytes(b"check", &mut challenge);
+                assert_eq!(challenge, expected_challenge);
+            }
+        }
+    }
+
+    // Prove `minimum_value + delta` (as a scalar, so it may exceed `u64::MAX`) against the minimum value promise by
+    // decomposing `delta` directly, as a modified prover could
+    fn verify_offset_proof(bit_length: usize, minimum_value: u64, delta: u64) -> bool {
+        let mut rng = ChaCha12Rng::seed_from_u64(8675309); // for testing only!
+        let params = RangeParameters::init(
+            bit_length,
+            1,
+            create_pedersen_gens_with_extension_degree(ExtensionDegree::DefaultPedersen),
+        )
+        .unwrap();
+        let mask = Scalar::random_not_zero(&mut rng);
+        let commitment = params
+            .pc_gens()
+            .commit(&(Scalar::from(minimum_value) + Scalar::from(delta)), &[mask])
+            .unwrap();
+        let witness = RangeWitness::init(vec![CommitmentOpening::new(delta, vec![mask])]).unwrap();
+        let statement = RangeStatement::init(params, vec![commitment], vec![Some(minimum_value)], None).unwrap();
+        let proof =
+            RangeProof::prove_offset_with_rng(&mut Transcript::new(b"Test"), &statement, &witness, &mut rng).unwrap();
+        let proof = RistrettoRangeProof::from_bytes(&proof.to_bytes()).unwrap();
+        RangeProof::verify_batch(
+            &mut [Transcript::new(b"Test")],
+            &[statement],
+            &[proof],
+            VerifyAction::VerifyOnly,
+        )
+        .is_ok()
+    }
+
+    /// Locks in the intended semantics of a minimum value promise `M` (GHSA-ff77-75hv-4fq9): verification attests to
+    /// `M <= v <= M + 2^n - 1`, not `v <= 2^n - 1`. Enforcing the strict upper bound is the caller's job.
+    #[test]
+    fn test_minimum_value_promise_bounds() {
+        // n = 8, M = 200, v = 300 > 2^8 - 1 is accepted
+        assert!(verify_offset_proof(8, 200, 100));
+        // n = 64, M = u64::MAX, v = 2^65 - 2 > u64::MAX is accepted
+        assert!(verify_offset_proof(64, u64::MAX, u64::MAX));
+
+        // n = 8, M = 200, v = 199: a valid 8-bit proof without a promise is rejected once the promise is added
+        let mut rng = ChaCha12Rng::seed_from_u64(8675309); // for testing only!
+        let params = RangeParameters::init(
+            8,
+            1,
+            create_pedersen_gens_with_extension_degree(ExtensionDegree::DefaultPedersen),
+        )
+        .unwrap();
+        let mask = Scalar::random_not_zero(&mut rng);
+        let commitment = params.pc_gens().commit(&Scalar::from(199u64), &[mask]).unwrap();
+        let witness = RangeWitness::init(vec![CommitmentOpening::new(199, vec![mask])]).unwrap();
+        let statement = RangeStatement::init(params.clone(), vec![commitment], vec![None], None).unwrap();
+        let proof = RangeProof::prove_with_rng(&mut Transcript::new(b"Test"), &statement, &witness, &mut rng).unwrap();
+        assert!(
+            RangeProof::verify_batch(
+                &mut [Transcript::new(b"Test")],
+                core::slice::from_ref(&statement),
+                core::slice::from_ref(&proof),
+                VerifyAction::VerifyOnly,
+            )
+            .is_ok()
+        );
+        let promised = RangeStatement::init(params, vec![commitment], vec![Some(200)], None).unwrap();
+        assert!(
+            RangeProof::verify_batch(
+                &mut [Transcript::new(b"Test")],
+                core::slice::from_ref(&promised),
+                &[proof],
+                VerifyAction::VerifyOnly,
+            )
+            .is_err()
+        );
+        // The honest prover refuses to prove it
+        assert!(matches!(
+            RangeProof::prove_with_rng(&mut Transcript::new(b"Test"), &promised, &witness, &mut rng),
+            Err(ProofError::InvalidArgument(ref msg)) if msg == "Minimum value is larger than value"
+        ));
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_too_many_rounds() {
+        let mut proof = RistrettoRangeProof {
+            a: CompressedRistretto::identity(),
+            a1: CompressedRistretto::identity(),
+            b: CompressedRistretto::identity(),
+            r1: Scalar::ZERO,
+            s1: Scalar::ZERO,
+            d1: vec![Scalar::ZERO],
+            li: vec![CompressedRistretto::identity(); usize::BITS as usize],
+            ri: vec![CompressedRistretto::identity(); usize::BITS as usize],
+            extension_degree: ExtensionDegree::DefaultPedersen,
+        };
+        assert!(matches!(
+            RistrettoRangeProof::from_bytes(&proof.to_bytes()),
+            Err(ProofError::InvalidLength(_))
+        ));
+
+        // One fewer round is the most a `usize` vector length allows
+        proof.li.pop();
+        proof.ri.pop();
+        assert!(RistrettoRangeProof::from_bytes(&proof.to_bytes()).is_ok());
     }
 
     #[test]

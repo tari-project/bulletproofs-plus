@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [0.5.4](https://github.com/tari-project/bulletproofs-plus/compare/v0.5.3...v0.5.4) (2026-12-09)
+
+### Bug Fixes
+
+* document that a minimum value promise `M` proves `M <= v <= M + 2^n - 1`, not `v <= 2^n - 1` ([GHSA-ff77-75hv-4fq9](https://github.com/tari-project/bulletproofs-plus/security/advisories/GHSA-ff77-75hv-4fq9))
+* validate folding round counts for each verification chunk (of up to 256 proofs) before any transcript work, and cap folding rounds when deserializing proofs
+
 ### [0.5.3](https://github.com/tari-project/bulletproofs-plus/compare/v0.5.2...v0.5.3) (2026-09-07)
 
 ## [0.4.0](https://github.com/tari-project/bulletproofs-plus/compare/v0.3.2...v0.4.0) (2024-05-07)
