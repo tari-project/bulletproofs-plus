@@ -17,6 +17,10 @@ use crate::{
 
 /// The range proof statement contains the generators, vector of commitments, vector of optional minimum promised
 /// values and a vector of optional seed nonces for mask recovery
+///
+/// A minimum value promise `M` for an `n`-bit range proof proves that the committed value `v` satisfies
+/// `M <= v <= M + 2^n - 1`, not `v <= 2^n - 1`. Callers that need `v <= 2^n - 1` must enforce it separately, for
+/// example by aggregating a commitment to `(2^n - 1) - v`; tari-crypto provides helpers for `n = 64`.
 #[derive(Clone)]
 pub struct RangeStatement<P: Compressable + Precomputable> {
     /// The generators and base points needed for aggregating range proofs
@@ -25,7 +29,8 @@ pub struct RangeStatement<P: Compressable + Precomputable> {
     pub commitments: Vec<P>,
     /// The aggregated compressed commitments
     pub commitments_compressed: Vec<P::Compressed>,
-    /// Optional minimum promised values
+    /// Optional minimum promised values; a promise `M` proves `M <= v <= M + 2^n - 1`, so it does not bound `v` by
+    /// `2^n - 1` (see the type-level documentation)
     pub minimum_value_promises: Vec<Option<u64>>,
     /// Optional seed nonce for mask recovery
     pub seed_nonce: Option<Scalar>,
