@@ -854,7 +854,7 @@ where
         let precomp = max_statement.generators.precomp();
 
         // Check every proof's folding rounds before any allocation or transcript work, so a malformed proof anywhere
-        // in the batch is rejected cheaply
+        // in this chunk (of up to `MAX_RANGE_PROOF_BATCH_SIZE` proofs) is rejected cheaply
         for (proof, statement) in range_proofs.iter().zip(statements) {
             if proof.li.len() != proof.ri.len() {
                 return Err(ProofError::InvalidLength(
@@ -1996,9 +1996,8 @@ mod tests {
     }
 
     // Prove `minimum_value + delta` (as a scalar, so it may exceed `u64::MAX`) against the minimum value promise by
-    // decomposing `delta` directly, as a modified prover could, then verify it against a commitment to `value` with
-    // the same mask
-    fn verify_offset_proof(bit_length: usize, minimum_value: u64, delta: u64, value: Scalar) -> bool {
+    // decomposing `delta` directly, as a modified prover could
+    fn verify_offset_proof(bit_length: usize, minimum_value: u64, delta: u64) -> bool {
         let mut rng = ChaCha12Rng::seed_from_u64(8675309); // for testing only!
         let params = RangeParameters::init(
             bit_length,
@@ -2012,13 +2011,10 @@ mod tests {
             .commit(&(Scalar::from(minimum_value) + Scalar::from(delta)), &[mask])
             .unwrap();
         let witness = RangeWitness::init(vec![CommitmentOpening::new(delta, vec![mask])]).unwrap();
-        let statement =
-            RangeStatement::init(params.clone(), vec![commitment], vec![Some(minimum_value)], None).unwrap();
+        let statement = RangeStatement::init(params, vec![commitment], vec![Some(minimum_value)], None).unwrap();
         let proof =
             RangeProof::prove_offset_with_rng(&mut Transcript::new(b"Test"), &statement, &witness, &mut rng).unwrap();
         let proof = RistrettoRangeProof::from_bytes(&proof.to_bytes()).unwrap();
-        let commitment = params.pc_gens().commit(&value, &[mask]).unwrap();
-        let statement = RangeStatement::init(params, vec![commitment], vec![Some(minimum_value)], None).unwrap();
         RangeProof::verify_batch(
             &mut [Transcript::new(b"Test")],
             &[statement],
@@ -2033,12 +2029,47 @@ mod tests {
     #[test]
     fn test_minimum_value_promise_bounds() {
         // n = 8, M = 200, v = 300 > 2^8 - 1 is accepted
-        assert!(verify_offset_proof(8, 200, 100, Scalar::from(300u64)));
+        assert!(verify_offset_proof(8, 200, 100));
         // n = 64, M = u64::MAX, v = 2^65 - 2 > u64::MAX is accepted
-        let v = Scalar::from(u64::MAX) + Scalar::from(u64::MAX);
-        assert!(verify_offset_proof(64, u64::MAX, u64::MAX, v));
-        // n = 8, M = 200, v = 199 is below the promise, so no 8-bit `delta` yields it and the proof is rejected
-        assert!(!verify_offset_proof(8, 200, 0, Scalar::from(199u64)));
+        assert!(verify_offset_proof(64, u64::MAX, u64::MAX));
+
+        // n = 8, M = 200, v = 199: a valid 8-bit proof without a promise is rejected once the promise is added
+        let mut rng = ChaCha12Rng::seed_from_u64(8675309); // for testing only!
+        let params = RangeParameters::init(
+            8,
+            1,
+            create_pedersen_gens_with_extension_degree(ExtensionDegree::DefaultPedersen),
+        )
+        .unwrap();
+        let mask = Scalar::random_not_zero(&mut rng);
+        let commitment = params.pc_gens().commit(&Scalar::from(199u64), &[mask]).unwrap();
+        let witness = RangeWitness::init(vec![CommitmentOpening::new(199, vec![mask])]).unwrap();
+        let statement = RangeStatement::init(params.clone(), vec![commitment], vec![None], None).unwrap();
+        let proof = RangeProof::prove_with_rng(&mut Transcript::new(b"Test"), &statement, &witness, &mut rng).unwrap();
+        assert!(
+            RangeProof::verify_batch(
+                &mut [Transcript::new(b"Test")],
+                core::slice::from_ref(&statement),
+                core::slice::from_ref(&proof),
+                VerifyAction::VerifyOnly,
+            )
+            .is_ok()
+        );
+        let promised = RangeStatement::init(params, vec![commitment], vec![Some(200)], None).unwrap();
+        assert!(
+            RangeProof::verify_batch(
+                &mut [Transcript::new(b"Test")],
+                core::slice::from_ref(&promised),
+                &[proof],
+                VerifyAction::VerifyOnly,
+            )
+            .is_err()
+        );
+        // The honest prover refuses to prove it
+        assert!(matches!(
+            RangeProof::prove_with_rng(&mut Transcript::new(b"Test"), &promised, &witness, &mut rng),
+            Err(ProofError::InvalidArgument(ref msg)) if msg == "Minimum value is larger than value"
+        ));
     }
 
     #[test]
